@@ -207,6 +207,22 @@ enum {
 	NFC_ECC_BCH60_1K,
 };
 
+/*
+ * Bring-up overrides for the pages the boot ROM reads (GXL stores them with
+ * BCH60 in 384 byte short mode, AXG with BCH8, which the driver assumes):
+ * boot_pages/boot_page_step as the DT amlogic,boot-pages/boot-page-step,
+ * boot_bch as the NFC BCH mode (1 = BCH8/512 ... 7 = BCH60/1K).
+ */
+static unsigned int boot_pages;
+module_param(boot_pages, uint, 0644);
+MODULE_PARM_DESC(boot_pages, "pages from 0 read by the boot ROM, 0 = device tree");
+static unsigned int boot_page_step;
+module_param(boot_page_step, uint, 0644);
+MODULE_PARM_DESC(boot_page_step, "interval of the boot ROM's pages, 0 = device tree");
+static unsigned int boot_bch;
+module_param(boot_bch, uint, 0644);
+MODULE_PARM_DESC(boot_bch, "NFC BCH mode of boot ROM pages, 0 = BCH8/1K (AXG)");
+
 #define MESON_ECC_DATA(b, s, sz)	{ .bch = (b), .strength = (s), .size = (sz) }
 
 static struct meson_nand_ecc meson_ecc[] = {
@@ -307,10 +323,27 @@ static void meson_nfc_cmd_seed(struct meson_nfc *nfc, u32 seed)
 static int meson_nfc_is_boot_page(struct nand_chip *nand, int page)
 {
 	const struct meson_nfc_nand_chip *meson_chip = to_meson_nand(nand);
+	u32 pages = meson_chip->boot_pages, step = meson_chip->boot_page_step;
 
-	return (nand->options & NAND_IS_BOOT_MEDIUM) &&
-	       !(page % meson_chip->boot_page_step) &&
-	       (page < meson_chip->boot_pages);
+	if (boot_pages && boot_page_step) {
+		pages = boot_pages;
+		step = boot_page_step;
+	} else if (!(nand->options & NAND_IS_BOOT_MEDIUM)) {
+		return 0;
+	}
+
+	return step && !(page % step) && page < pages;
+}
+
+/*
+ * Info words the NFC writes per page: one per ECC step, and in the boot
+ * ROM's short mode one per 384 byte block, writesize / 512 of them.
+ */
+static int meson_nfc_info_len(struct nand_chip *nand)
+{
+	struct mtd_info *mtd = nand_to_mtd(nand);
+
+	return max_t(int, nand->ecc.steps, mtd->writesize / 512) * PER_INFO_BYTE;
 }
 
 static void meson_nfc_cmd_access(struct nand_chip *nand, int raw, bool dir, int page)
@@ -358,7 +391,8 @@ static void meson_nfc_cmd_access(struct nand_chip *nand, int raw, bool dir, int 
 		pages = mtd->writesize / 512;
 
 		scrambler = NFC_CMD_SCRAMBLER_ENABLE;
-		cmd = CMDRWGEN(DMA_DIR(dir), scrambler, NFC_ECC_BCH8_1K,
+		cmd = CMDRWGEN(DMA_DIR(dir), scrambler,
+			       boot_bch ? boot_bch : NFC_ECC_BCH8_1K,
 			       NFC_CMD_SHORTMODE_ENABLE, pagesize, pages);
 	} else {
 		pagesize = nand->ecc.size >> 3;
@@ -781,7 +815,7 @@ static int meson_nfc_write_page_sub(struct nand_chip *nand,
 	meson_nfc_select_chip(nand, nand->cur_cs);
 
 	data_len =  mtd->writesize + mtd->oobsize;
-	info_len = nand->ecc.steps * PER_INFO_BYTE;
+	info_len = meson_nfc_info_len(nand);
 
 	ret = meson_nfc_rw_cmd_prepare_and_execute(nand, page, DIRWRITE);
 	if (ret)
@@ -822,7 +856,7 @@ static int meson_nfc_write_page_hwecc(struct nand_chip *nand,
 	u8 *oob_buf = nand->oob_poi;
 
 	memcpy(meson_chip->data_buf, buf, mtd->writesize);
-	memset(meson_chip->info_buf, 0, nand->ecc.steps * PER_INFO_BYTE);
+	memset(meson_chip->info_buf, 0, meson_nfc_info_len(nand));
 	meson_nfc_set_user_byte(nand, oob_buf);
 
 	return meson_nfc_write_page_sub(nand, page, 0);
@@ -860,7 +894,7 @@ static int meson_nfc_read_page_sub(struct nand_chip *nand,
 	meson_nfc_select_chip(nand, nand->cur_cs);
 
 	data_len =  mtd->writesize + mtd->oobsize;
-	info_len = nand->ecc.steps * PER_INFO_BYTE;
+	info_len = meson_nfc_info_len(nand);
 
 	ret = meson_nfc_rw_cmd_prepare_and_execute(nand, page, DIRREAD);
 	if (ret)
@@ -911,6 +945,23 @@ static int meson_nfc_read_page_hwecc(struct nand_chip *nand, u8 *buf,
 	ret = meson_nfc_read_page_sub(nand, page, 0);
 	if (ret)
 		return ret;
+
+	if (boot_bch && meson_nfc_is_boot_page(nand, page)) {
+		struct meson_nfc *nfc = nand_get_controller_data(nand);
+		int n = mtd->writesize / 512, bad = 0, worst = 0, k;
+
+		/* Short mode: one info word per 384 byte block; summarize them. */
+		for (k = 0; k < n; k++) {
+			u64 w = le64_to_cpu(meson_chip->info_buf[k]);
+
+			if (ECC_ERR_CNT(w) == ECC_UNCORRECTABLE)
+				bad++;
+			else
+				worst = max_t(int, worst, ECC_ERR_CNT(w));
+		}
+		dev_info(nfc->dev, "boot page %d, bch mode %u: %d/%d blocks uncorrectable, worst %d bitflips\n",
+			 page, boot_bch, bad, n, worst);
+	}
 
 	meson_nfc_get_user_byte(nand, oob_buf);
 	ret = meson_nfc_ecc_correct(nand, &bitflips, &correct_bitmap);
@@ -1252,7 +1303,7 @@ static int meson_chip_buffer_init(struct nand_chip *nand)
 	nsectors = mtd->writesize / nand->ecc.size;
 
 	page_bytes =  mtd->writesize + mtd->oobsize;
-	info_bytes = nsectors * PER_INFO_BYTE;
+	info_bytes = max_t(u32, nsectors, mtd->writesize / 512) * PER_INFO_BYTE;
 
 	meson_chip->data_buf = kmalloc(page_bytes, GFP_KERNEL);
 	if (!meson_chip->data_buf)
