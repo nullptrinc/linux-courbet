@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * km5 with the NAND controller enabled, for READ-ONLY experiments.
+ * The only MTD device is one read-only partition over the whole chip
+ * (the master device stays unregistered); no on-flash bad block table.
+ * ECC strength is a first guess: 16 KiB pages with 1280 OOB bytes fit BCH40/1K.
+ */
+#include "meson-gxl-s905x-km5.dts"
+
+&pinctrl_periphs {
+	nand_all_pins: nand-all {
+		mux {
+			groups = "emmc_nand_d07", "nand_ce0", "nand_rb0", "nand_ale",
+				 "nand_cle", "nand_wen_clk", "nand_ren_wr";
+			function = "nand";
+			input-enable;
+			bias-pull-up;
+		};
+	};
+};
+
+&apb {
+	nfc: nand-controller@74800 {
+		compatible = "amlogic,meson-gxl-nfc";
+		reg = <0x0 0x74800 0x0 0x100>, <0x0 0x74000 0x0 0x800>;
+		reg-names = "nfc", "emmc";
+		interrupts = <GIC_SPI 34 IRQ_TYPE_EDGE_RISING>;
+		clocks = <&clkc CLKID_SD_EMMC_C>, <&clkc CLKID_FCLK_DIV2>;
+		clock-names = "core", "device";
+		pinctrl-0 = <&nand_all_pins>;
+		pinctrl-names = "default";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		nand@0 {
+			reg = <0>;
+			nand-rb = <0>;
+			nand-ecc-strength = <40>;
+			nand-ecc-step-size = <1024>;
+
+			partitions {
+				compatible = "fixed-partitions";
+				#address-cells = <2>;
+				#size-cells = <2>;
+
+				nand-all@0 {
+					label = "km5-nand-ro";
+					reg = <0x0 0x0 0x2 0x0>;
+					read-only;
+				};
+			};
+		};
+	};
+};
