@@ -115,6 +115,7 @@
 #define PER_INFO_BYTE		8
 
 #define NFC_CMD_RAW_LEN	GENMASK(13, 0)
+#define NFC_RAW_CHUNK		8192
 
 #define NFC_COLUMN_ADDR_0	0
 #define NFC_COLUMN_ADDR_1	0
@@ -328,6 +329,29 @@ static void meson_nfc_cmd_access(struct nand_chip *nand, int raw, bool dir, int 
 
 	if (raw) {
 		len = mtd->writesize + mtd->oobsize;
+		if (len > NFC_CMD_RAW_LEN) {
+			int off;
+
+			/*
+			 * The raw length field is 14 bits, so pages larger than
+			 * 16 KiB minus one (16 KiB + OOB MLC parts) go in chunks,
+			 * each with the DMA address moved on. The scrambler would
+			 * restart its sequence on every chunk, so such raw
+			 * accesses move the bytes exactly as they are in the array.
+			 */
+			for (off = 0; off < len; off += NFC_RAW_CHUNK) {
+				int chunk = min_t(int, len - off, NFC_RAW_CHUNK);
+
+				if (off) {
+					writel(GENCMDDADDRL(NFC_CMD_ADL, nfc->daddr + off),
+					       nfc->reg_base + NFC_REG_CMD);
+					writel(GENCMDDADDRH(NFC_CMD_ADH, nfc->daddr + off),
+					       nfc->reg_base + NFC_REG_CMD);
+				}
+				writel(chunk | DMA_DIR(dir), nfc->reg_base + NFC_REG_CMD);
+			}
+			return;
+		}
 		cmd = len | scrambler | DMA_DIR(dir);
 	} else if (meson_nfc_is_boot_page(nand, page)) {
 		pagesize = NFC_SHORT_MODE_ECC_SZ >> 3;
@@ -1305,6 +1329,11 @@ static int meson_nand_bch_mode(struct nand_chip *nand)
 	return -EINVAL;
 }
 
+/* Overrides the device tree's nand-ecc-strength (1 KiB steps), for bring-up. */
+static unsigned int ecc_strength;
+module_param(ecc_strength, uint, 0444);
+MODULE_PARM_DESC(ecc_strength, "BCH strength per 1 KiB step (8..60), 0 = device tree");
+
 static void meson_nand_detach_chip(struct nand_chip *nand)
 {
 	meson_nfc_free_buffer(nand);
@@ -1328,10 +1357,15 @@ static int meson_nand_attach_chip(struct nand_chip *nand)
 	}
 
 	raw_writesize = mtd->writesize + mtd->oobsize;
-	if (raw_writesize > NFC_CMD_RAW_LEN) {
-		dev_err(nfc->dev, "too big write size in raw mode: %d > %ld\n",
-			raw_writesize, NFC_CMD_RAW_LEN);
-		return -EINVAL;
+	if (raw_writesize > NFC_CMD_RAW_LEN)
+		dev_info(nfc->dev, "raw page of %d bytes goes in %d byte chunks\n",
+			 raw_writesize, NFC_RAW_CHUNK);
+
+	if (ecc_strength) {
+		dev_info(nfc->dev, "ECC strength %u/1024 from the module parameter\n",
+			 ecc_strength);
+		nand->ecc.strength = ecc_strength;
+		nand->ecc.size = 1024;
 	}
 
 	if (nand->bbt_options & NAND_BBT_USE_FLASH)
